@@ -1,21 +1,51 @@
 # Modules builtin
 import json
-from typing import Literal
+import logging
+import sys
+from logging import getLogger
+from typing import TypedDict
 
 # Modules tiers
 # Framework de création d'outil CLI
 import click
 
+
+class AnsiColorFormatter(logging.Formatter):
+    """Credits: https://medium.com/@kamilmatejuk/inside-python-colorful-logging-ad3a74442cc6"""
+
+    def format(self, record: logging.LogRecord):
+        no_style = "\033[0m"
+        bold = "\033[91m"
+        grey = "\033[90m"
+        yellow = "\033[93m"
+        red = "\033[31m"
+        red_light = "\033[91m"
+        start_style = {
+            "DEBUG": grey,
+            "INFO": no_style,
+            "WARNING": yellow,
+            "ERROR": red,
+            "CRITICAL": red_light + bold,
+        }.get(record.levelname, no_style)
+        end_style = no_style
+        return f"{start_style}{super().format(record)}{end_style}"
+
+
+LOGGER = getLogger(__name__)
+
 # On permet la validation du JSON brut si le module jsonschema est bien dans l'environnement Python courant.
 try:
-    from jsonschema import validate, ValidationError
+    from jsonschema import ValidationError, validate
+
+    LOGGER.debug("JSON schema validation available on this installation")
 
     CAN_CHECK_SCHEMA = True
-except:
-    print(
-        "Module 'jsonschema' non trouvé. Il n'y aura pas de validation de schéma JSON des données source."
+except ImportError as e:
+    LOGGER.critical(
+        f"Module 'jsonschema' non trouvé. Il n'y aura pas de validation de schéma JSON des données source. ({e})"
     )
     CAN_CHECK_SCHEMA = False
+    sys.exit(1)
 
 import csv
 
@@ -25,11 +55,36 @@ DONNEES_IMPUTATIONS_BRUT: str = (
 )
 # Nom du fichier de validation JSONSchema
 DONNEES_JSONSCHEMA: str = "employes-data.schema.json"
-OUTPUT_FILENAME_PREFIX: str = "resume-rh"
-# Chemin d'écriture du fichier CSV de résumé statistique
-CSV_OUTPUT_FILENAME: str = f"{OUTPUT_FILENAME_PREFIX}.csv"
-# Chemin d'écriture du fichier JSON de résumé statistique
-JSON_OUTPUT_FILENAME: str = f"{OUTPUT_FILENAME_PREFIX}.json"
+SUPPORTED_OUTPUT_FORMATS: list[str] = ["json", "csv"]
+
+
+class InputEmployee(TypedDict):
+    name: str
+    job: str
+    hourly_rate: int
+    weekly_hours_worked: int
+    contract_hours: int
+
+
+class Employee(InputEmployee):
+    salaire_mensuel: float
+
+
+class SalaryStatistics(TypedDict):
+    salaire_moyen: float
+    salaire_max: float
+    salaire_min: float
+    nb_employes: int
+
+
+class BranchStatistics(TypedDict):
+    imputations: list[Employee]
+    statistiques: SalaryStatistics
+
+
+class GroupStatistics(TypedDict):
+    filiales: dict[str, BranchStatistics]
+    statistiques: SalaryStatistics
 
 
 def validate_json_data(data: dict, jsonschema_filename: str) -> bool:
@@ -45,54 +100,63 @@ def validate_json_data(data: dict, jsonschema_filename: str) -> bool:
     try:
         with open(jsonschema_filename) as f:
             json_schema = json.load(f)
-    except Exception as e:
-        print(
+    except OSError as e:
+        LOGGER.error(
             f"Impossible d'ouvrir le fichier de schéma JSON {jsonschema_filename}. Validation impossible. ({e})"
         )
         return False
 
     try:
+        LOGGER.debug(
+            f"Validating JSON schema of imported JSON against {jsonschema_filename}"
+        )
         validate(instance=data, schema=json_schema)
         return True
     except ValidationError as e:
-        print("❌ Erreur de validation détectée :")
-        print(f"Message : {e.message}")
-        print(
+        LOGGER.error("❌ Erreur de validation détectée :")
+        LOGGER.error(f"Message : {e.message}")
+        LOGGER.error(
             f"Emplacement dans le JSON : {' -> '.join(str(p) for p in e.absolute_path)}"
         )
         return False
 
 
-def generate_statistics(json_filename: str) -> dict:
+def generate_statistics(json_filename: str) -> GroupStatistics | None:
     """Génère et retourne des statistiques à partir du fichier JSON fourni.
 
     Args:
         json_filename (str): Fichier JSON de salaires pour le groupe, ses filiales et employées.
 
     Returns:
-        dict: Un dictionnaire reprenant les données du JSON, enrichies de statistiques. {} en cas d'échec d'ouverture du json
+        GroupStatistics: Les données du JSON enrichies de statistiques.
+        None: Si le fichier ne peut pas être ouvert ou si sa validation échoue.
     """
+    LOGGER.debug("Generating statistics")
     try:
         with open(json_filename, "r") as f:
-            donnees_imputation = json.load(f)
-    except Exception as e:
-        print(f"Could not load file: {json_filename} (Details: {e})")
-        return {}
+            donnees_imputation: dict[str, list[InputEmployee]] = json.load(f)
+            LOGGER.debug(f"Read and parsed {json_filename}")
+    except OSError as e:
+        LOGGER.error(f"Could not load file: {json_filename} (Details: {e})")
+        return None
 
     if CAN_CHECK_SCHEMA and not validate_json_data(
         donnees_imputation, DONNEES_JSONSCHEMA
     ):
-        print(
+        LOGGER.error(
             "Echec de validation du fichier de données. Abandon du travail statistique."
         )
-        return {}
+        return None
 
-    for filiale, employes in donnees_imputation.items():
+    LOGGER.debug("Summing salaries & averages globally...")
+    filiales: dict[str, BranchStatistics] = {}
+    for filiale, employes_source in donnees_imputation.items():
         masse_salariale_mensuelle = 0
         salaire_mensuel_moyen = 0
         salaire_mensuel_maximum = 0
         salaire_mensuel_minimum = 999999
-        for employe in employes:
+        employes: list[Employee] = []
+        for employe in employes_source:
             salaire_hebdomadaire_hors_heures_sup = (
                 employe["hourly_rate"] * employe["contract_hours"]
             )
@@ -104,15 +168,22 @@ def generate_statistics(json_filename: str) -> dict:
             salaire_mensuel = (
                 salaire_hebdomadaire_hors_heures_sup + extra_hebdomadaire_heures_sup
             ) * 4
-            employe["salaire_mensuel"] = salaire_mensuel
+            employes.append(
+                {
+                    "name": employe["name"],
+                    "job": employe["job"],
+                    "hourly_rate": employe["hourly_rate"],
+                    "weekly_hours_worked": employe["weekly_hours_worked"],
+                    "contract_hours": employe["contract_hours"],
+                    "salaire_mensuel": salaire_mensuel,
+                }
+            )
             masse_salariale_mensuelle += salaire_mensuel
-            if salaire_mensuel > salaire_mensuel_maximum:
-                salaire_mensuel_maximum = salaire_mensuel
-            if salaire_mensuel < salaire_mensuel_minimum:
-                salaire_mensuel_minimum = salaire_mensuel
+            salaire_mensuel_maximum = max(salaire_mensuel_maximum, salaire_mensuel)
+            salaire_mensuel_minimum = min(salaire_mensuel_minimum, salaire_mensuel)
         salaire_mensuel_moyen = masse_salariale_mensuelle / (len(employes))
 
-        donnees_imputation[filiale] = {
+        filiales[filiale] = {
             "imputations": employes,
             "statistiques": {
                 "salaire_moyen": salaire_mensuel_moyen,
@@ -122,52 +193,53 @@ def generate_statistics(json_filename: str) -> dict:
             },
         }
 
-    donnees_groupe = {"filiales": donnees_imputation, "statistiques": {}}
-    # import pprint; pprint.pprint(donnees_groupe)
-
     salaire_moyen_groupe_acc = 0
     salaire_minimum_groupe = 99999999
     salaire_maximum_groupe = 0
     nb_employes = 0
 
-    for _, donnees_filiale in donnees_groupe["filiales"].items():
+    for donnees_filiale in filiales.values():
+        LOGGER.debug("Per branch summing...")
         statistiques_filiale = donnees_filiale["statistiques"]
         salaire_moyen_groupe_acc += statistiques_filiale["salaire_moyen"]
-        if salaire_minimum_groupe > statistiques_filiale["salaire_min"]:
-            salaire_minimum_groupe = statistiques_filiale["salaire_min"]
-        if salaire_maximum_groupe < statistiques_filiale["salaire_max"]:
-            salaire_maximum_groupe = statistiques_filiale["salaire_max"]
+        salaire_minimum_groupe = min(
+            salaire_minimum_groupe, statistiques_filiale["salaire_min"]
+        )
+        salaire_maximum_groupe = max(
+            salaire_maximum_groupe, statistiques_filiale["salaire_max"]
+        )
         nb_employes += statistiques_filiale["nb_employes"]
 
-    nb_filiales = len(donnees_groupe["filiales"])
-    donnees_groupe["statistiques"]["salaire_moyen"] = (
-        salaire_moyen_groupe_acc / nb_filiales
-    )
-    donnees_groupe["statistiques"]["salaire_min"] = salaire_minimum_groupe
-    donnees_groupe["statistiques"]["salaire_max"] = salaire_maximum_groupe
-    donnees_groupe["statistiques"]["nb_employes"] = nb_employes
+    nb_filiales = len(filiales)
+    statistiques_groupe: SalaryStatistics = {
+        "salaire_moyen": salaire_moyen_groupe_acc / nb_filiales,
+        "salaire_min": salaire_minimum_groupe,
+        "salaire_max": salaire_maximum_groupe,
+        "nb_employes": nb_employes,
+    }
+    LOGGER.debug(f"{nb_filiales} branches processed")
 
-    return donnees_groupe
+    return {"filiales": filiales, "statistiques": statistiques_groupe}
 
 
 def print_bar() -> None:
     """Affiche une barre horizontale"""
-    print("=" * 70)
+    LOGGER.info("=" * 70)
 
 
-def print_employees_salaries(employes: list[dict]) -> None:
+def print_employees_salaries(employes: list[Employee]) -> None:
     """Affiche en colonnes le nom, poste, salaire mensuel d'un bloc d'employés.
 
     Args:
         employes (list[dict]): Liste de dictionnaires d'employés, chacun ayant pour clé "job", "name", "salaire_mensuel".
     """
     for employe in employes:
-        print(
+        LOGGER.info(
             f"{employe['name'].ljust(15)} | {employe['job'].ljust(20)}| Salaire mensuel: {employe['salaire_mensuel']:.2f}€"
         )
 
 
-def print_hr_statistics(stats: dict, entite: str) -> None:
+def print_hr_statistics(stats: SalaryStatistics, entite: str) -> None:
     """Affiche les statistiques RH d'un bloc de données statistiques.
 
     Args:
@@ -175,85 +247,202 @@ def print_hr_statistics(stats: dict, entite: str) -> None:
         entite (str): Nom du groupe de l'entité, commençant par un déterminant le/la/l'.
     """
     print_bar()
-    print()
-    print(f"Statistiques des salaires pour {entite}:")
-    print(f"Salaire moyen: {stats['salaire_moyen']:.2f}€")
-    print(f"Salaire le plus élevé: {stats['salaire_max']:.2f}€")
-    print(f"Salaire le plus bas: {stats['salaire_min']:.2f}€")
-    print(f"Nombre d'employés: {stats['nb_employes']}")
-    print()
+    LOGGER.info("")
+    LOGGER.info(f"Statistiques des salaires pour {entite}:")
+    LOGGER.info(f"Salaire moyen: {stats['salaire_moyen']:.2f}€")
+    LOGGER.info(f"Salaire le plus élevé: {stats['salaire_max']:.2f}€")
+    LOGGER.info(f"Salaire le plus bas: {stats['salaire_min']:.2f}€")
+    LOGGER.info(f"Nombre d'employés: {stats['nb_employes']}")
+    LOGGER.info("")
     print_bar()
 
 
-def print_group_statistics(donnees_groupe: dict) -> None:
+def print_group_statistics(donnees_groupe: GroupStatistics) -> None:
     """Affiche les statistiques de tout le groupe.
 
     Args:
         donnees_groupe (dict): Dictionnaire profond des salaires & statistiques du groupe et ses filiales.
     """
-    print("Groupe")
-    print()
+    LOGGER.info("Groupe")
+    LOGGER.info("")
     print_hr_statistics(donnees_groupe["statistiques"], "le groupe")
-    print()
+    LOGGER.info("")
 
     for nom_filiale, donnees_filiale in donnees_groupe["filiales"].items():
-        print(f"Entreprise: {nom_filiale}")
-        print()
+        LOGGER.info(f"Entreprise: {nom_filiale}")
+        LOGGER.info("")
         print_employees_salaries(donnees_filiale["imputations"])
-        print()
+        LOGGER.info("")
         print_hr_statistics(
             donnees_filiale["statistiques"], f"l'entreprise {nom_filiale}"
         )
 
 
-def generate_json_summary(group_stats: dict):
-    with open(JSON_OUTPUT_FILENAME, "w+") as fp:
-        json.dump(group_stats, fp)
+def generate_json_summary(group_stats: GroupStatistics, output_filename: str) -> None:
+    """Write summary into JSON file
+
+    Args:
+        group_stats (dict): Pre-generated summary deep dictionary
+        output_filename (str): Name of the file to write JSON to
+    """
+    LOGGER.debug("Writing JSON summary")
+    try:
+        with open(output_filename, "w+") as fp:
+            json.dump(group_stats, fp)
+    except OSError as e:
+        LOGGER.error(f"Error: {e}")
+        LOGGER.critical(f"Could not write JSON summary to {output_filename}")
+        sys.exit(1)
+    LOGGER.info(f"Wrote JSON summary to {output_filename}")
 
 
-def generate_csv_summary(group_stats: dict):
-    raise NotImplementedError
-    # with open(CSV_OUTPUT_FILENAME, "w") as csvfile:
-    #     writer = csv.writer(csvfile, delimiter=';', quotechar='|', quoting=csv.QUOTE_MINIMAL)
-    #     writer.writerow(["Filiale", "Nom employé", "Prénom employé", "Salaire mensuel"])
+def personalize_csv_filename(csv_filename: str, personalization: str) -> str:
+    """Make a pre-suffix to a CSV filename
+
+    Example: "company.csv" with personalization="branch" gives "company.branch.csv"
+
+    Args:
+        csv_filename (str): The input file name
+        personalization (str): The pre-suffix to add to
+
+    Returns:
+        str: csv_filename with .csv prefixed with personalization
+    """
+    return csv_filename.replace(".csv", f".{personalization.strip().lower()}.csv")
 
 
-@click.command
+def generate_csv_summary(group_stats: GroupStatistics, output_filename: str) -> None:
+    """Write summary into CSV files (*.group.csv and *.employees.csv)
+
+    Args:
+        group_stats (dict): Pre-generated summary deep dictionary
+        output_filename (str): Root name of the files to write CSV to
+    """
+
+    LOGGER.debug("Writing group-wide CSV")
+    group_wide_csv_filename = personalize_csv_filename(output_filename, "group")
+    try:
+        with open(group_wide_csv_filename, "w") as csvfile:
+            writer = csv.writer(
+                csvfile, delimiter=";", quotechar="|", quoting=csv.QUOTE_MINIMAL
+            )
+            writer.writerow(["filiale"] + list(group_stats["statistiques"]))
+            writer.writerow(["groupe"] + list(group_stats["statistiques"].values()))
+            for filiale, filiale_all_data in group_stats["filiales"].items():
+                writer.writerow(
+                    [filiale] + list(filiale_all_data["statistiques"].values())
+                )
+    except csv.Error as e:
+        LOGGER.error(f"{e}")
+        LOGGER.critical(f"Could not write to {group_wide_csv_filename}")
+    LOGGER.info(f"Wrote {group_wide_csv_filename}")
+
+    LOGGER.debug("Writing per-employee salaries CSV")
+    employees_csv_filename = personalize_csv_filename(output_filename, "employees")
+    try:
+        with open(employees_csv_filename, "w") as csvfile:
+            writer = csv.writer(
+                csvfile, delimiter=";", quotechar="|", quoting=csv.QUOTE_MINIMAL
+            )
+            wrote_header = False
+            for filiale, filiale_all_data in group_stats["filiales"].items():
+                for filiale_employee in filiale_all_data["imputations"]:
+                    if not wrote_header:
+                        writer.writerow(["filiale"] + list(filiale_employee))
+                    writer.writerow([filiale] + list(filiale_employee.values()))
+    except csv.Error as e:
+        LOGGER.error(f"{e}")
+        LOGGER.critical(f"Could not write to {employees_csv_filename}")
+    LOGGER.info(f"Wrote {employees_csv_filename}")
+
+
+def setup_logger(quiet: bool, verbose: bool) -> None:
+    """Set up program-wide logger style & level.
+
+    Args:
+        quiet (bool): True if should be quiet
+        verbose (bool): True if should be verbose
+    """
+    handler = logging.StreamHandler()
+    formatter = AnsiColorFormatter("{message}", style="{")
+    handler.setFormatter(formatter)
+
+    if quiet:
+        LOGGER.setLevel(logging.ERROR)
+        handler.setLevel(logging.ERROR)
+    elif verbose:
+        LOGGER.setLevel(logging.DEBUG)
+        handler.setLevel(logging.DEBUG)
+    else:
+        LOGGER.setLevel(logging.INFO)
+        handler.setLevel(logging.INFO)
+    LOGGER.addHandler(handler)
+
+
+@click.command(
+    help="Générateur de statistiques de salaires",
+    short_help="Statistiques de salaires",
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 @click.argument(
     "json_db",
     default=DONNEES_IMPUTATIONS_BRUT,
     help="Nom de la base de données brutes JSON",
 )
 @click.option(
+    "-q",
     "--quiet",
-    default=False,
-    show_default=True,
+    is_flag=True,
     help="Ne rien afficher en sortie standard",
 )
-@click.argument(
-    "output-format",
-    default=None,
-    help="Si fourni, exporte un fichier en format JSON ou CSV",
+@click.option(
+    "-v",
+    "--verbose",
+    is_flag=True,
+    help="Afficher le maximum d'informations",
 )
-@click.argument(
-    "output-filename",
+@click.option(
+    "-o",
+    "--output-filename",
     default="",
-    help=f"Si fourni, exporte un fichier en format JSON ou CSV sur un chemin différent de {OUTPUT_FILENAME_PREFIX}.json/.csv",
+    help="Si fourni, exporte un fichier en format JSON ou CSV (selon extension).",
 )
 def generate_statistics_cli(
     json_db: str,
     quiet: bool = False,
-    output_format: Literal["", "json", "csv"] = "",
+    verbose: bool = False,
     output_filename: str = "",
 ):
+    setup_logger(quiet, verbose)
     """Génère des statistiques salariales sur une base de données JSON"""
     group_stats = generate_statistics(json_db)
-    if not quiet and not output_format:
-        print_group_statistics(group_stats)
-    if output_format == "json":
-        generate_json_summary(group_stats)
+    if group_stats is None:
+        LOGGER.critical(f"Fichier vide ou ouverture impossible: {json_db}")
+        sys.exit(1)
+    output_format = ""
+    if output_filename:
+        if "." in output_filename:
+            output_format = output_filename.split(".")[-1].lower().strip()
+            if output_format not in SUPPORTED_OUTPUT_FORMATS:
+                LOGGER.critical(
+                    f"Format de sortie non supporté: {output_format}. (vs. {SUPPORTED_OUTPUT_FORMATS})"
+                )
+                sys.exit(1)
+        else:
+            LOGGER.critical("Cannot guess output format from filename extension.")
+            sys.exit(1)
+    if not output_format:
+        if quiet:
+            LOGGER.critical(
+                "No output format given, but asked to be quiet. Doing nothing."
+            )
+            sys.exit(1)
+        else:
+            print_group_statistics(group_stats)
+    elif output_format == "json":
+        generate_json_summary(group_stats, output_filename)
     elif output_format == "csv":
-        generate_csv_summary(group_stats)
+        generate_csv_summary(group_stats, output_filename)
 
 
 if __name__ == "__main__":
