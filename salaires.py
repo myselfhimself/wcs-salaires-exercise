@@ -1,12 +1,12 @@
-# Modules builtin
+# Built-in modules
 import json
 import logging
 import sys
 from logging import getLogger
 from typing import TypedDict
 
-# Modules tiers
-# Framework de création d'outil CLI
+# Third-party modules
+# CLI creation framework
 import click
 
 
@@ -33,7 +33,7 @@ class AnsiColorFormatter(logging.Formatter):
 
 LOGGER = getLogger(__name__)
 
-# On permet la validation du JSON brut si le module jsonschema est bien dans l'environnement Python courant.
+# Enable raw JSON validation when jsonschema is available in the current Python environment.
 try:
     from jsonschema import ValidationError, validate
 
@@ -42,19 +42,19 @@ try:
     CAN_CHECK_SCHEMA = True
 except ImportError as e:
     LOGGER.critical(
-        f"Module 'jsonschema' non trouvé. Il n'y aura pas de validation de schéma JSON des données source. ({e})"
+        f"Module 'jsonschema' not found. Source data JSON schema validation will not be available. ({e})"
     )
     CAN_CHECK_SCHEMA = False
     sys.exit(1)
 
 import csv
 
-# Nom du fichier JSON avec données brutes de salaire hebdomaire par filiale et employé.
-DONNEES_IMPUTATIONS_BRUT: str = (
-    "employes-data.json"  # anciennement: "employes-data-6ab4f4869d438034200738.json"
+# Name of the JSON file containing raw weekly salary data by branch and employee.
+RAW_ALLOCATION_DATA: str = (
+    "employes-data.json"  # previously: "employes-data-6ab4f4869d438034200738.json"
 )
-# Nom du fichier de validation JSONSchema
-DONNEES_JSONSCHEMA: str = "employes-data.schema.json"
+# Name of the JSON Schema validation file
+DATA_JSON_SCHEMA: str = "employes-data.schema.json"
 SUPPORTED_OUTPUT_FORMATS: list[str] = ["json", "csv"]
 
 
@@ -67,42 +67,42 @@ class InputEmployee(TypedDict):
 
 
 class Employee(InputEmployee):
-    salaire_mensuel: float
+    monthly_salary: float
 
 
 class SalaryStatistics(TypedDict):
-    salaire_moyen: float
-    salaire_max: float
-    salaire_min: float
-    nb_employes: int
+    average_salary: float
+    max_salary: float
+    min_salary: float
+    employee_count: int
 
 
 class BranchStatistics(TypedDict):
-    imputations: list[Employee]
-    statistiques: SalaryStatistics
+    employees: list[Employee]
+    statistics: SalaryStatistics
 
 
 class GroupStatistics(TypedDict):
-    filiales: dict[str, BranchStatistics]
-    statistiques: SalaryStatistics
+    branches: dict[str, BranchStatistics]
+    statistics: SalaryStatistics
 
 
 def validate_json_data(data: dict, jsonschema_filename: str) -> bool:
-    """Valide les données d'un dictionnaire issu de JSON selon un JSON Schema.
+    """Validate JSON dictionary data against a JSON Schema.
 
     Args:
-        data (dict): Données d'un JSON non encore validé.
-        jsonschema_filename (dict): Nom de fichier du schéma JSON à utiliser.
+        data (dict): Data from a JSON object that has not yet been validated.
+        jsonschema_filename (str): Name of the JSON Schema file to use.
 
     Returns:
-        bool: True si le dictionnaire est valide, False avec des explications autrement.
+        bool: True if the dictionary is valid, False otherwise.
     """
     try:
         with open(jsonschema_filename) as f:
             json_schema = json.load(f)
     except OSError as e:
         LOGGER.error(
-            f"Impossible d'ouvrir le fichier de schéma JSON {jsonschema_filename}. Validation impossible. ({e})"
+            f"Could not open JSON schema file {jsonschema_filename}. Validation is impossible. ({e})"
         )
         return False
 
@@ -113,168 +113,166 @@ def validate_json_data(data: dict, jsonschema_filename: str) -> bool:
         validate(instance=data, schema=json_schema)
         return True
     except ValidationError as e:
-        LOGGER.error("❌ Erreur de validation détectée :")
-        LOGGER.error(f"Message : {e.message}")
-        LOGGER.error(
-            f"Emplacement dans le JSON : {' -> '.join(str(p) for p in e.absolute_path)}"
-        )
+        LOGGER.error("❌ Validation error detected:")
+        LOGGER.error(f"Message: {e.message}")
+        LOGGER.error(f"Location in JSON: {' -> '.join(str(p) for p in e.absolute_path)}")
         return False
 
 
 def generate_statistics(json_filename: str) -> GroupStatistics | None:
-    """Génère et retourne des statistiques à partir du fichier JSON fourni.
+    """Generate and return statistics from the provided JSON file.
 
     Args:
-        json_filename (str): Fichier JSON de salaires pour le groupe, ses filiales et employées.
+        json_filename (str): JSON salary file for the group, its branches, and employees.
 
     Returns:
-        GroupStatistics: Les données du JSON enrichies de statistiques.
-        None: Si le fichier ne peut pas être ouvert ou si sa validation échoue.
+        GroupStatistics: JSON data enriched with statistics.
+        None: If the file cannot be opened or validation fails.
     """
     LOGGER.debug("Generating statistics")
     try:
         with open(json_filename, "r") as f:
-            donnees_imputation: dict[str, list[InputEmployee]] = json.load(f)
+            allocation_data: dict[str, list[InputEmployee]] = json.load(f)
             LOGGER.debug(f"Read and parsed {json_filename}")
     except OSError as e:
         LOGGER.error(f"Could not load file: {json_filename} (Details: {e})")
         return None
 
     if CAN_CHECK_SCHEMA and not validate_json_data(
-        donnees_imputation, DONNEES_JSONSCHEMA
+        allocation_data, DATA_JSON_SCHEMA
     ):
         LOGGER.error(
-            "Echec de validation du fichier de données. Abandon du travail statistique."
+            "Data file validation failed. Stopping statistical processing."
         )
         return None
 
     LOGGER.debug("Summing salaries & averages globally...")
-    filiales: dict[str, BranchStatistics] = {}
-    for filiale, employes_source in donnees_imputation.items():
-        masse_salariale_mensuelle = 0
-        salaire_mensuel_moyen = 0
-        salaire_mensuel_maximum = 0
-        salaire_mensuel_minimum = 999999
-        employes: list[Employee] = []
-        for employe in employes_source:
-            salaire_hebdomadaire_hors_heures_sup = (
-                employe["hourly_rate"] * employe["contract_hours"]
+    branches: dict[str, BranchStatistics] = {}
+    for branch, source_employees in allocation_data.items():
+        monthly_payroll = 0
+        average_monthly_salary = 0
+        maximum_monthly_salary = 0
+        minimum_monthly_salary = 999999
+        employees: list[Employee] = []
+        for employee in source_employees:
+            base_weekly_salary = (
+                employee["hourly_rate"] * employee["contract_hours"]
             )
-            extra_hebdomadaire_heures_sup = (
-                employe["hourly_rate"]
+            overtime_weekly_salary = (
+                employee["hourly_rate"]
                 * 1.5
-                * (employe["weekly_hours_worked"] - employe["contract_hours"])
+                * (employee["weekly_hours_worked"] - employee["contract_hours"])
             )
-            salaire_mensuel = (
-                salaire_hebdomadaire_hors_heures_sup + extra_hebdomadaire_heures_sup
+            monthly_salary = (
+                base_weekly_salary + overtime_weekly_salary
             ) * 4
-            employes.append(
+            employees.append(
                 {
-                    "name": employe["name"],
-                    "job": employe["job"],
-                    "hourly_rate": employe["hourly_rate"],
-                    "weekly_hours_worked": employe["weekly_hours_worked"],
-                    "contract_hours": employe["contract_hours"],
-                    "salaire_mensuel": salaire_mensuel,
+                    "name": employee["name"],
+                    "job": employee["job"],
+                    "hourly_rate": employee["hourly_rate"],
+                    "weekly_hours_worked": employee["weekly_hours_worked"],
+                    "contract_hours": employee["contract_hours"],
+                    "monthly_salary": monthly_salary,
                 }
             )
-            masse_salariale_mensuelle += salaire_mensuel
-            salaire_mensuel_maximum = max(salaire_mensuel_maximum, salaire_mensuel)
-            salaire_mensuel_minimum = min(salaire_mensuel_minimum, salaire_mensuel)
-        salaire_mensuel_moyen = masse_salariale_mensuelle / (len(employes))
+            monthly_payroll += monthly_salary
+            maximum_monthly_salary = max(maximum_monthly_salary, monthly_salary)
+            minimum_monthly_salary = min(minimum_monthly_salary, monthly_salary)
+        average_monthly_salary = monthly_payroll / len(employees)
 
-        filiales[filiale] = {
-            "imputations": employes,
-            "statistiques": {
-                "salaire_moyen": salaire_mensuel_moyen,
-                "salaire_max": salaire_mensuel_maximum,
-                "salaire_min": salaire_mensuel_minimum,
-                "nb_employes": len(employes),
+        branches[branch] = {
+            "employees": employees,
+            "statistics": {
+                "average_salary": average_monthly_salary,
+                "max_salary": maximum_monthly_salary,
+                "min_salary": minimum_monthly_salary,
+                "employee_count": len(employees),
             },
         }
 
-    salaire_moyen_groupe_acc = 0
-    salaire_minimum_groupe = 99999999
-    salaire_maximum_groupe = 0
-    nb_employes = 0
+    group_average_salary_acc = 0
+    group_minimum_salary = 99999999
+    group_maximum_salary = 0
+    employee_count = 0
 
-    for donnees_filiale in filiales.values():
+    for branch_data in branches.values():
         LOGGER.debug("Per branch summing...")
-        statistiques_filiale = donnees_filiale["statistiques"]
-        salaire_moyen_groupe_acc += statistiques_filiale["salaire_moyen"]
-        salaire_minimum_groupe = min(
-            salaire_minimum_groupe, statistiques_filiale["salaire_min"]
+        branch_statistics = branch_data["statistics"]
+        group_average_salary_acc += branch_statistics["average_salary"]
+        group_minimum_salary = min(
+            group_minimum_salary, branch_statistics["min_salary"]
         )
-        salaire_maximum_groupe = max(
-            salaire_maximum_groupe, statistiques_filiale["salaire_max"]
+        group_maximum_salary = max(
+            group_maximum_salary, branch_statistics["max_salary"]
         )
-        nb_employes += statistiques_filiale["nb_employes"]
+        employee_count += branch_statistics["employee_count"]
 
-    nb_filiales = len(filiales)
-    statistiques_groupe: SalaryStatistics = {
-        "salaire_moyen": salaire_moyen_groupe_acc / nb_filiales,
-        "salaire_min": salaire_minimum_groupe,
-        "salaire_max": salaire_maximum_groupe,
-        "nb_employes": nb_employes,
+    branch_count = len(branches)
+    group_statistics: SalaryStatistics = {
+        "average_salary": group_average_salary_acc / branch_count,
+        "min_salary": group_minimum_salary,
+        "max_salary": group_maximum_salary,
+        "employee_count": employee_count,
     }
-    LOGGER.debug(f"{nb_filiales} branches processed")
+    LOGGER.debug(f"{branch_count} branches processed")
 
-    return {"filiales": filiales, "statistiques": statistiques_groupe}
+    return {"branches": branches, "statistics": group_statistics}
 
 
 def print_bar() -> None:
-    """Affiche une barre horizontale"""
+    """Print a horizontal bar."""
     LOGGER.info("=" * 70)
 
 
-def print_employees_salaries(employes: list[Employee]) -> None:
-    """Affiche en colonnes le nom, poste, salaire mensuel d'un bloc d'employés.
+def print_employees_salaries(employees: list[Employee]) -> None:
+    """Print employee names, jobs, and monthly salaries in columns.
 
     Args:
-        employes (list[dict]): Liste de dictionnaires d'employés, chacun ayant pour clé "job", "name", "salaire_mensuel".
+        employees (list[Employee]): Employee dictionaries containing job, name, and monthly_salary.
     """
-    for employe in employes:
+    for employee in employees:
         LOGGER.info(
-            f"{employe['name'].ljust(15)} | {employe['job'].ljust(20)}| Salaire mensuel: {employe['salaire_mensuel']:.2f}€"
+            f"{employee['name'].ljust(15)} | {employee['job'].ljust(20)}| Monthly salary: {employee['monthly_salary']:.2f}EUR"
         )
 
 
-def print_hr_statistics(stats: SalaryStatistics, entite: str) -> None:
-    """Affiche les statistiques RH d'un bloc de données statistiques.
+def print_hr_statistics(stats: SalaryStatistics, entity: str) -> None:
+    """Print HR statistics for a block of statistical data.
 
     Args:
-        stats (dict): Bloc de données statistiques, avec les clés "salaire_moyen", "salaire_max", "salaire_min", "nb_employes".
-        entite (str): Nom du groupe de l'entité, commençant par un déterminant le/la/l'.
+        stats (SalaryStatistics): Statistical data containing salary and employee count values.
+        entity (str): Name of the entity.
     """
     print_bar()
     LOGGER.info("")
-    LOGGER.info(f"Statistiques des salaires pour {entite}:")
-    LOGGER.info(f"Salaire moyen: {stats['salaire_moyen']:.2f}€")
-    LOGGER.info(f"Salaire le plus élevé: {stats['salaire_max']:.2f}€")
-    LOGGER.info(f"Salaire le plus bas: {stats['salaire_min']:.2f}€")
-    LOGGER.info(f"Nombre d'employés: {stats['nb_employes']}")
+    LOGGER.info(f"Statistiques des salaires pour {entity}:")
+    LOGGER.info(f"Salaire moyen: {stats['average_salary']:.2f}EUR")
+    LOGGER.info(f"Salaire le plus élevé: {stats['max_salary']:.2f}EUR")
+    LOGGER.info(f"Salaire le plus bas: {stats['min_salary']:.2f}EUR")
+    LOGGER.info(f"Nombre d'employés: {stats['employee_count']}")
     LOGGER.info("")
     print_bar()
 
 
-def print_group_statistics(donnees_groupe: GroupStatistics) -> None:
-    """Affiche les statistiques de tout le groupe.
+def print_group_statistics(group_data: GroupStatistics) -> None:
+    """Print statistics for the entire group.
 
     Args:
-        donnees_groupe (dict): Dictionnaire profond des salaires & statistiques du groupe et ses filiales.
+        group_data (GroupStatistics): Nested salary and statistics data for the group and its branches.
     """
     LOGGER.info("Groupe")
     LOGGER.info("")
-    print_hr_statistics(donnees_groupe["statistiques"], "le groupe")
+    print_hr_statistics(group_data["statistics"], "le groupe")
     LOGGER.info("")
 
-    for nom_filiale, donnees_filiale in donnees_groupe["filiales"].items():
-        LOGGER.info(f"Entreprise: {nom_filiale}")
+    for branch_name, branch_data in group_data["branches"].items():
+        LOGGER.info(f"Entreprise: {branch_name}")
         LOGGER.info("")
-        print_employees_salaries(donnees_filiale["imputations"])
+        print_employees_salaries(branch_data["employees"])
         LOGGER.info("")
         print_hr_statistics(
-            donnees_filiale["statistiques"], f"l'entreprise {nom_filiale}"
+            branch_data["statistics"], f"l'entreprise {branch_name}"
         )
 
 
@@ -326,11 +324,11 @@ def generate_csv_summary(group_stats: GroupStatistics, output_filename: str) -> 
             writer = csv.writer(
                 csvfile, delimiter=";", quotechar="|", quoting=csv.QUOTE_MINIMAL
             )
-            writer.writerow(["filiale"] + list(group_stats["statistiques"]))
-            writer.writerow(["groupe"] + list(group_stats["statistiques"].values()))
-            for filiale, filiale_all_data in group_stats["filiales"].items():
+            writer.writerow(["branch"] + list(group_stats["statistics"]))
+            writer.writerow(["group"] + list(group_stats["statistics"].values()))
+            for branch, branch_all_data in group_stats["branches"].items():
                 writer.writerow(
-                    [filiale] + list(filiale_all_data["statistiques"].values())
+                    [branch] + list(branch_all_data["statistics"].values())
                 )
     except csv.Error as e:
         LOGGER.error(f"{e}")
@@ -345,11 +343,12 @@ def generate_csv_summary(group_stats: GroupStatistics, output_filename: str) -> 
                 csvfile, delimiter=";", quotechar="|", quoting=csv.QUOTE_MINIMAL
             )
             wrote_header = False
-            for filiale, filiale_all_data in group_stats["filiales"].items():
-                for filiale_employee in filiale_all_data["imputations"]:
+            for branch, branch_all_data in group_stats["branches"].items():
+                for branch_employee in branch_all_data["employees"]:
                     if not wrote_header:
-                        writer.writerow(["filiale"] + list(filiale_employee))
-                    writer.writerow([filiale] + list(filiale_employee.values()))
+                        writer.writerow(["branch"] + list(branch_employee))
+                        wrote_header = True
+                    writer.writerow([branch] + list(branch_employee.values()))
     except csv.Error as e:
         LOGGER.error(f"{e}")
         LOGGER.critical(f"Could not write to {employees_csv_filename}")
@@ -380,32 +379,32 @@ def setup_logger(quiet: bool, verbose: bool) -> None:
 
 
 @click.command(
-    help="Générateur de statistiques de salaires",
-    short_help="Statistiques de salaires",
+    help="Salary statistics generator",
+    short_help="Salary statistics",
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 @click.argument(
     "json_db",
-    default=DONNEES_IMPUTATIONS_BRUT,
-    help="Nom de la base de données brutes JSON",
+    default=RAW_ALLOCATION_DATA,
+    help="Name of the raw JSON database",
 )
 @click.option(
     "-q",
     "--quiet",
     is_flag=True,
-    help="Ne rien afficher en sortie standard",
+    help="Do not display anything on standard output",
 )
 @click.option(
     "-v",
     "--verbose",
     is_flag=True,
-    help="Afficher le maximum d'informations",
+    help="Display maximum information",
 )
 @click.option(
     "-o",
     "--output-filename",
     default="",
-    help="Si fourni, exporte un fichier en format JSON ou CSV (selon extension).",
+    help="If provided, export a file in JSON or CSV format based on the extension.",
 )
 def generate_statistics_cli(
     json_db: str,
@@ -414,10 +413,10 @@ def generate_statistics_cli(
     output_filename: str = "",
 ):
     setup_logger(quiet, verbose)
-    """Génère des statistiques salariales sur une base de données JSON"""
+    """Generate salary statistics from a JSON database."""
     group_stats = generate_statistics(json_db)
     if group_stats is None:
-        LOGGER.critical(f"Fichier vide ou ouverture impossible: {json_db}")
+        LOGGER.critical(f"Empty file or unable to open: {json_db}")
         sys.exit(1)
     output_format = ""
     if output_filename:
