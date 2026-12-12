@@ -1,8 +1,10 @@
 # Built-in modules
+import csv
 import json
 import logging
 import sys
 from logging import getLogger
+from pathlib import Path
 from typing import TypedDict
 
 # Third-party modules
@@ -11,7 +13,9 @@ import click
 
 
 class AnsiColorFormatter(logging.Formatter):
-    """Credits: https://medium.com/@kamilmatejuk/inside-python-colorful-logging-ad3a74442cc6"""
+    """Helps formatting console phrases with colors.
+    Credits: https://medium.com/@kamilmatejuk/inside-python-colorful-logging-ad3a74442cc6
+    """
 
     def format(self, record: logging.LogRecord):
         no_style = "\033[0m"
@@ -31,6 +35,7 @@ class AnsiColorFormatter(logging.Formatter):
         return f"{start_style}{super().format(record)}{end_style}"
 
 
+# Global logger object
 LOGGER = getLogger(__name__)
 
 # Enable raw JSON validation when jsonschema is available in the current Python environment.
@@ -47,10 +52,8 @@ except ImportError as e:
     CAN_CHECK_SCHEMA = False
     sys.exit(1)
 
-import csv
-
 # Name of the JSON file containing raw weekly salary data by branch and employee.
-RAW_ALLOCATION_DATA: str = (
+RAW_TIMESHEETS_DATA: str = (
     "employes-data.json"  # previously: "employes-data-6ab4f4869d438034200738.json"
 )
 # Name of the JSON Schema validation file
@@ -58,6 +61,7 @@ DATA_JSON_SCHEMA: str = "employes-data.schema.json"
 SUPPORTED_OUTPUT_FORMATS: list[str] = ["json", "csv"]
 
 
+# Typings of the in-memory statistics database (a deep dictionary)
 class InputEmployee(TypedDict):
     name: str
     job: str
@@ -115,7 +119,9 @@ def validate_json_data(data: dict, jsonschema_filename: str) -> bool:
     except ValidationError as e:
         LOGGER.error("❌ Validation error detected:")
         LOGGER.error(f"Message: {e.message}")
-        LOGGER.error(f"Location in JSON: {' -> '.join(str(p) for p in e.absolute_path)}")
+        LOGGER.error(
+            f"Location in JSON: {' -> '.join(str(p) for p in e.absolute_path)}"
+        )
         return False
 
 
@@ -132,40 +138,36 @@ def generate_statistics(json_filename: str) -> GroupStatistics | None:
     LOGGER.debug("Generating statistics")
     try:
         with open(json_filename, "r") as f:
-            allocation_data: dict[str, list[InputEmployee]] = json.load(f)
+            timesheets_data: dict[str, list[InputEmployee]] = json.load(f)
             LOGGER.debug(f"Read and parsed {json_filename}")
     except OSError as e:
         LOGGER.error(f"Could not load file: {json_filename} (Details: {e})")
         return None
 
-    if CAN_CHECK_SCHEMA and not validate_json_data(
-        allocation_data, DATA_JSON_SCHEMA
-    ):
-        LOGGER.error(
-            "Data file validation failed. Stopping statistical processing."
-        )
+    if CAN_CHECK_SCHEMA and not validate_json_data(timesheets_data, DATA_JSON_SCHEMA):
+        LOGGER.error("Data file validation failed. Stopping statistical processing.")
         return None
 
     LOGGER.debug("Summing salaries & averages globally...")
     branches: dict[str, BranchStatistics] = {}
-    for branch, source_employees in allocation_data.items():
+    for branch, source_employees in timesheets_data.items():
         monthly_payroll = 0
         average_monthly_salary = 0
         maximum_monthly_salary = 0
         minimum_monthly_salary = 999999
         employees: list[Employee] = []
         for employee in source_employees:
-            base_weekly_salary = (
-                employee["hourly_rate"] * employee["contract_hours"]
-            )
+            LOGGER.debug(f"Studying {branch} > {employee['name']}")
+            LOGGER.debug("Base weekly salary...")
+            base_weekly_salary = employee["hourly_rate"] * employee["contract_hours"]
+            LOGGER.debug("Base weekly salary with extra hours...")
             overtime_weekly_salary = (
                 employee["hourly_rate"]
                 * 1.5
                 * (employee["weekly_hours_worked"] - employee["contract_hours"])
             )
-            monthly_salary = (
-                base_weekly_salary + overtime_weekly_salary
-            ) * 4
+            LOGGER.debug("Monthly salary...")
+            monthly_salary = (base_weekly_salary + overtime_weekly_salary) * 4
             employees.append(
                 {
                     "name": employee["name"],
@@ -176,6 +178,7 @@ def generate_statistics(json_filename: str) -> GroupStatistics | None:
                     "monthly_salary": monthly_salary,
                 }
             )
+            LOGGER.debug("Min/max salary re-ranking")
             monthly_payroll += monthly_salary
             maximum_monthly_salary = max(maximum_monthly_salary, monthly_salary)
             minimum_monthly_salary = min(minimum_monthly_salary, monthly_salary)
@@ -271,9 +274,7 @@ def print_group_statistics(group_data: GroupStatistics) -> None:
         LOGGER.info("")
         print_employees_salaries(branch_data["employees"])
         LOGGER.info("")
-        print_hr_statistics(
-            branch_data["statistics"], f"l'entreprise {branch_name}"
-        )
+        print_hr_statistics(branch_data["statistics"], f"l'entreprise {branch_name}")
 
 
 def generate_json_summary(group_stats: GroupStatistics, output_filename: str) -> None:
@@ -327,9 +328,7 @@ def generate_csv_summary(group_stats: GroupStatistics, output_filename: str) -> 
             writer.writerow(["branch"] + list(group_stats["statistics"]))
             writer.writerow(["group"] + list(group_stats["statistics"].values()))
             for branch, branch_all_data in group_stats["branches"].items():
-                writer.writerow(
-                    [branch] + list(branch_all_data["statistics"].values())
-                )
+                writer.writerow([branch] + list(branch_all_data["statistics"].values()))
     except csv.Error as e:
         LOGGER.error(f"{e}")
         LOGGER.critical(f"Could not write to {group_wide_csv_filename}")
@@ -378,6 +377,101 @@ def setup_logger(quiet: bool, verbose: bool) -> None:
     LOGGER.addHandler(handler)
 
 
+def show_in_streamlit(json_db: str) -> None:
+    """Launch this script as a Streamlit app."""
+    LOGGER.critical("Faites Ctrl+C pour quitter !")
+    try:
+        import streamlit as st
+    except ImportError as e:
+        LOGGER.error(f"{e}")
+        LOGGER.critical("Could not import streamlit. Aborting.")
+        sys.exit(1)
+
+    LOGGER.debug("Running streamlit from an internal call.")
+    script_path = str(Path(__file__).resolve())
+    sys.argv[:] = [script_path, json_db]
+    st.App(script_path).run()
+
+
+def filter_df(df: list[Employee], query: str) -> list[Employee]:
+    """Filter employees according to query found in employee or job fields (case insensitive)
+
+    Args:
+        df (list[Employee]): List of employees
+        query (str): any string
+
+    Returns:
+        list([Employee]): A filtered list of employees
+    """
+    if not query:
+        return df
+    lq = query.lower()
+    return [
+        employee
+        for employee in df
+        if lq in employee["name"].lower() or lq in employee["job"].lower()
+    ]
+
+
+def render_streamlit_app() -> None:
+    """Render salary statistics in the active Streamlit session."""
+    try:
+        import streamlit as st
+    except ImportError as e:
+        LOGGER.error(f"{e}")
+        LOGGER.critical("Could not import streamlit. Aborting.")
+        sys.exit(1)
+
+    # Piping the JSON database, with a statistics-computing pass, into Streamlit
+    script_args = sys.argv[1:]
+    if script_args and script_args[0] == "--":
+        script_args = script_args[1:]
+    json_db = script_args[0] if script_args else RAW_TIMESHEETS_DATA
+    group_stats = generate_statistics(json_db)
+    if group_stats is None:
+        st.error(f"Could not load or validate salary data from {json_db}.")
+        return
+
+    # UI Building
+    # Title
+    st.title("Statistiques salariales du groupe")
+
+    # Shared search bar, across all tables, seeking in name and job fields among employees
+    search_query = st.text_input(
+        "Recherche dans toutes les tables",
+        placeholder="Taper un nom propre ou nom de poste",
+    )
+
+    # Top-level group metrics
+    group_metrics = group_stats["statistics"]
+    group_columns = st.columns(4)
+    group_columns[0].metric("Salaire moyen", f"{group_metrics['average_salary']:.2f} €")
+    group_columns[1].metric("Salaire maximum", f"{group_metrics['max_salary']:.2f} €")
+    group_columns[2].metric("Salaire minimum", f"{group_metrics['min_salary']:.2f} €")
+    group_columns[3].metric("Employés", group_metrics["employee_count"])
+
+    # Per branch statistics
+    for branch_name, branch_data in group_stats["branches"].items():
+        with st.expander(branch_name, expanded=True, width="stretch"):
+            branch_metrics = branch_data["statistics"]
+            branch_columns = st.columns(4)
+            branch_columns[0].metric(
+                "Salaire moyen", f"{branch_metrics['average_salary']:.2f} €"
+            )
+            branch_columns[1].metric(
+                "Salaire maximum", f"{branch_metrics['max_salary']} €"
+            )
+            branch_columns[2].metric(
+                "Salaire minimum", f"{branch_metrics['min_salary']} €"
+            )
+            branch_columns[3].metric("Employés", branch_metrics["employee_count"])
+            st.dataframe(
+                filter_df(branch_data["employees"], search_query),
+                hide_index=True,
+                width="stretch",
+            )
+
+
 @click.command(
     help="Salary statistics generator",
     short_help="Salary statistics",
@@ -385,7 +479,7 @@ def setup_logger(quiet: bool, verbose: bool) -> None:
 )
 @click.argument(
     "json_db",
-    default=RAW_ALLOCATION_DATA,
+    default=RAW_TIMESHEETS_DATA,
     help="Name of the raw JSON database",
 )
 @click.option(
@@ -406,14 +500,25 @@ def setup_logger(quiet: bool, verbose: bool) -> None:
     default="",
     help="If provided, export a file in JSON or CSV format based on the extension.",
 )
+@click.option("-s", "--streamlit", is_flag=True, help="Show results in Streamlit")
 def generate_statistics_cli(
     json_db: str,
     quiet: bool = False,
     verbose: bool = False,
     output_filename: str = "",
+    streamlit: bool = False,
 ):
+    """Generate salary statistics from a JSON database on the command line.
+
+    Args:
+        json_db (str): The database file path.
+        quiet (bool): Whether to avoid printing much on the standard output.
+        verbose (bool): Whether to print much details (debug..) on the standard output.
+        output_filename (str): A .json or .csv file name where to write the summary.
+        streamlit (bool): Whether to open a Streamlit builtin server and show a web page representing the data.
+    """
+
     setup_logger(quiet, verbose)
-    """Generate salary statistics from a JSON database."""
     group_stats = generate_statistics(json_db)
     if group_stats is None:
         LOGGER.critical(f"Empty file or unable to open: {json_db}")
@@ -430,7 +535,9 @@ def generate_statistics_cli(
         else:
             LOGGER.critical("Cannot guess output format from filename extension.")
             sys.exit(1)
-    if not output_format:
+    if streamlit:
+        show_in_streamlit(json_db)
+    elif not output_format:
         if quiet:
             LOGGER.critical(
                 "No output format given, but asked to be quiet. Doing nothing."
@@ -444,5 +551,18 @@ def generate_statistics_cli(
         generate_csv_summary(group_stats, output_filename)
 
 
+def is_running_in_streamlit() -> bool:
+    """Service provider to the streamlit runner to avoid multiple runtimes"""
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+    except ImportError:
+        return False
+    return get_script_run_ctx(suppress_warning=True) is not None
+
+
 if __name__ == "__main__":
-    generate_statistics_cli()
+    # Do not allow double running of this script as a streamlit app
+    if is_running_in_streamlit():
+        render_streamlit_app()
+    else:
+        generate_statistics_cli()
